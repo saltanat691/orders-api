@@ -1,0 +1,15 @@
+services:
+  db:
+    image: postgres:16
+    container_name: orders_db
+    environment:
+      POSTGRES_USER: orders
+      POSTGRES_PASSWORD: orders
+      POSTGRES_DB: orders_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - orders_pgdata:/var/lib/postgresql/data
+
+volumes:
+  orders_pgdata:
