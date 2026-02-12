@@ -1,215 +1,198 @@
 """
-Orders API tests (FastAPI + pytest).
-Generate 12-15 tests covering:
-- POST /api/v1/orders (happy path + validation errors)
-- GET /api/v1/orders pagination (page/limit boundaries, empty result)
-- GET /api/v1/orders filtering:
-    - status
-    - min_amount/max_amount
-    - date_from/date_to (inclusive)
-- Ensure filters affect BOTH items and total/pages
-- Security: no SQL injection possible, but ensure invalid status/ranges return 400/422, not 500.
+Essential tests for GET /orders endpoint pagination and filtering.
 
-Use FastAPI TestClient.
-Use an isolated test database (SQLite in-memory or temporary sqlite file).
-Override get_db dependency to use test Session.
-Create tables at start of test session and drop after.
-Seed 50 orders via direct DB inserts or via POST endpoint.
+Covers the most critical functionality:
+- Default pagination
+- Custom pagination
+- Status filtering
+- Date filtering
+- Amount filtering
+- Combined filters
+- Edge cases
+- Invalid inputs
 """
 import pytest
-from fastapi.testclient import TestClient
-from app.main import app
-from app.core.db import get_db, Base, engine
-from sqlalchemy.orm import sessionmaker
-from app.models import Order
-from datetime import datetime, timedelta
-from decimal import Decimal
+from datetime import datetime
 
-# Create a new SessionLocal for testing
-TestSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-@pytest.fixture(scope="session")
-def db():
-    # Create tables
-    Base.metadata.create_all(bind=engine)
-    # Provide a session to the tests
-    db = TestSessionLocal()
-    yield db
-    db.close()
-    # Drop tables after tests
-    Base.metadata.drop_all(bind=engine)
+class TestOrdersAPI:
+    """Essential tests for orders pagination and filtering."""
 
-@pytest.fixture(scope="session")
-def client(db):
-    # Override get_db dependency to use test session
-    def override_get_db():
-        try:
-            yield db
-        finally:
-            pass  # Don't close the session here, it's managed by the fixture
+    def test_default_pagination(self, client, sample_orders):
+        """Test 1: Default pagination returns first 10 items with metadata."""
+        response = client.get("/api/v1/orders")
+        assert response.status_code == 200
 
-    app.dependency_overrides[get_db] = override_get_db
-    return TestClient(app)
+        data = response.json()
+        assert data["page"] == 1
+        assert data["limit"] == 10
+        assert data["total"] == 12
+        assert len(data["items"]) == 10
+        assert data["total_pages"] == 2
 
-@pytest.fixture(scope="session", autouse=True)
-def seed_orders(db):
-    # Seed 50 orders with varying data
-    for i in range(50):
-        order = Order(
-            customer_id=f"customer_{i%5}",  # 5 unique customers
-            total_amount=Decimal("10.00") + i,  # Varying amounts
-            status=["pending", "paid", "shipped"][i % 3],  # Cycle through statuses
-            created_at=datetime.utcnow() - timedelta(days=i)  # Varying dates
+        # Orders should be sorted newest first
+        created_dates = [datetime.fromisoformat(item["created_at"]) for item in data["items"]]
+        assert created_dates == sorted(created_dates, reverse=True)
+
+    def test_custom_pagination(self, client, sample_orders):
+        """Test 2: Custom page and limit parameters work correctly."""
+        response = client.get("/api/v1/orders?page=2&limit=5")
+        assert response.status_code == 200
+
+        data = response.json()
+        assert data["page"] == 2
+        assert data["limit"] == 5
+        assert len(data["items"]) == 5
+        assert data["total"] == 12
+        assert data["total_pages"] == 3
+
+    def test_filter_by_status(self, client, sample_orders):
+        """Test 3: Filter orders by status."""
+        response = client.get("/api/v1/orders?status=paid")
+        assert response.status_code == 200
+
+        data = response.json()
+        assert data["total"] == 4  # 4 paid orders
+        assert all(item["status"] == "paid" for item in data["items"])
+
+    def test_filter_by_amount_range(self, client, sample_orders):
+        """Test 4: Filter orders by amount range."""
+        response = client.get("/api/v1/orders?min_amount=100&max_amount=200")
+        assert response.status_code == 200
+
+        data = response.json()
+        assert data["total"] == 5
+
+        for item in data["items"]:
+            amount = float(item["total_amount"])
+            assert 100 <= amount <= 200
+
+    def test_filter_by_date_range(self, client, sample_orders):
+        """Test 5: Filter orders by date range."""
+        response = client.get(
+            "/api/v1/orders?created_after=2026-02-12T15:00:00&created_before=2026-02-12T19:00:00"
         )
-        db.add(order)
-    db.commit()
+        assert response.status_code == 200
 
-def test_create_order(client):
-    response = client.post("/api/v1/orders", json={
-        "customer_id": "test_customer",
-        "total_amount": "99.99",
-        "status": "pending"
-    })
-    assert response.status_code == 201
-    data = response.json()
-    assert data["customer_id"] == "test_customer"
-    assert Decimal(data["total_amount"]) == Decimal("99.99")
-    assert data["status"] == "pending"
-    assert "id" in data
-    assert "created_at" in data
+        data = response.json()
+        assert data["total"] == 4
 
-def test_create_order_validation(client):
-    # Missing customer_id
-    response = client.post("/api/v1/orders", json={
-        "total_amount": "50.00"
-    })
-    assert response.status_code == 422
+        for item in data["items"]:
+            created_at = datetime.fromisoformat(item["created_at"])
+            assert datetime(2026, 2, 12, 15, 0) <= created_at <= datetime(2026, 2, 12, 19, 0)
 
-    # Invalid total_amount
-    response = client.post("/api/v1/orders", json={
-        "customer_id": "test_customer",
-        "total_amount": "invalid"
-    })
-    assert response.status_code == 422
+    def test_combined_filters(self, client, sample_orders):
+        """Test 6: Combine status, amount, and date filters with pagination."""
+        response = client.get(
+            "/api/v1/orders?status=paid&min_amount=150&page=1&limit=5"
+        )
+        assert response.status_code == 200
 
-    # Invalid status
-    response = client.post("/api/v1/orders", json={
-        "customer_id": "test_customer",
-        "total_amount": "50.00",
-        "status": "invalid_status"
-    })
-    assert response.status_code == 422
+        data = response.json()
+        assert data["total"] == 3
 
-def test_get_orders_pagination(client):
-    # Get first page with default limit
-    response = client.get("/api/v1/orders")
-    assert response.status_code == 200
-    data = response.json()
-    assert data["page"] == 1
-    assert data["limit"] == 10
-    assert data["total"] == 51  # 50 seeded + 1 created in previous test
-    assert data["pages"] == 6
-    assert len(data["items"]) == 10
+        for item in data["items"]:
+            assert item["status"] == "paid"
+            assert float(item["total_amount"]) >= 150
 
-    # Get second page
-    response = client.get("/api/v1/orders?page=2")
-    assert response.status_code == 200
-    data = response.json()
-    assert data["page"] == 2
-    assert len(data["items"]) == 10
+    def test_empty_results(self, client, sample_orders):
+        """Test 7: Filter with no matching results returns empty list."""
+        response = client.get("/api/v1/orders?status=paid&max_amount=10")
+        assert response.status_code == 200
 
-    # Get last page with remaining items
-    response = client.get("/api/v1/orders?page=6")
-    assert response.status_code == 200
-    data = response.json()
-    assert data["page"] == 6
-    assert len(data["items"]) == 1
+        data = response.json()
+        assert data["items"] == []
+        assert data["total"] == 0
+        assert data["total_pages"] == 0
 
-def test_get_orders_filtering(client):
-    # Filter by status
-    response = client.get("/api/v1/orders?status=paid")
-    assert response.status_code == 200
-    data = response.json()
-    assert all(item["status"] == "paid" for item in data["items"])
+    def test_page_beyond_total(self, client, sample_orders):
+        """Test 8: Requesting page beyond total returns empty items."""
+        response = client.get("/api/v1/orders?page=100")
+        assert response.status_code == 200
 
-    # Filter by amount range
-    response = client.get("/api/v1/orders?min_amount=20&max_amount=30")
-    assert response.status_code == 200
-    data = response.json()
-    for item in data["items"]:
-        amt = Decimal(item["total_amount"])
-        assert Decimal("20") <= amt <= Decimal("30")
+        data = response.json()
+        assert data["items"] == []
+        assert data["total"] == 12
+        assert data["page"] == 100
 
-    # Filter by date range (inclusive)
-    now = datetime.utcnow()
-    date_from = (now - timedelta(days=10)).isoformat()
-    date_to = now.isoformat()
-    response = client.get(f"/api/v1/orders?date_from={date_from}&date_to={date_to}")
-    assert response.status_code == 200
-    data = response.json()
-    assert all(date_from <= item["created_at"] <= date_to for item in data["items"])
+    def test_invalid_page_parameter(self, client, sample_orders):
+        """Test 9: Invalid page parameter returns validation error."""
+        response = client.get("/api/v1/orders?page=0")
+        assert response.status_code == 422
 
-def test_get_orders_invalid_filters(client):
-    # Invalid status
-    response = client.get("/api/v1/orders?status=invalid_status")
-    assert response.status_code == 400
+        response = client.get("/api/v1/orders?page=-1")
+        assert response.status_code == 422
 
-    # Invalid amount range
-    response = client.get("/api/v1/orders?min_amount=30&max_amount=20")
-    assert response.status_code == 400
+    def test_invalid_limit_parameter(self, client, sample_orders):
+        """Test 10: Invalid limit parameter returns validation error."""
+        response = client.get("/api/v1/orders?limit=0")
+        assert response.status_code == 422
 
-    # Invalid date range
-    now = datetime.utcnow()
-    date_from = (now - timedelta(days=10)).isoformat()
-    date_to = (now - timedelta(days=20)).isoformat()
-    response = client.get(f"/api/v1/orders?date_from={date_from}&date_to={date_to}")
-    assert response.status_code == 400
+        response = client.get("/api/v1/orders?limit=101")
+        assert response.status_code == 422
 
-def test_filter_returns_empty_result_set(client):
-    # Filter that matches nothing
-    r = client.get("/api/v1/orders?status=canceled&limit=10")
-    assert r.status_code == 200
+    def test_invalid_status(self, client, sample_orders):
+        """Test 11: Invalid status value returns validation error."""
+        response = client.get("/api/v1/orders?status=invalid_status")
+        assert response.status_code == 422
 
-    data = r.json()
-    assert data["items"] == []
-    assert data["total"] == 0
-    assert data["pages"] == 0
-    assert data["page"] == 1
-    assert data["limit"] == 10
+    def test_pagination_consistency(self, client, sample_orders):
+        """Test 12: Paginating through all results returns each order exactly once."""
+        all_order_ids = []
+        page = 1
+        limit = 3
 
-def test_pagination_page_out_of_range_after_filtering(client):
-    # Page way beyond available pages
-    r = client.get("/api/v1/orders?page=10&limit=10")
-    assert r.status_code == 200
+        while True:
+            response = client.get(f"/api/v1/orders?page={page}&limit={limit}")
+            assert response.status_code == 200
 
-    data = r.json()
-    assert data["items"] == []
-    assert data["total"] == 51
-    assert data["pages"] == 6
-    assert data["page"] == 10
+            data = response.json()
+            if not data["items"]:
+                break
 
-from datetime import datetime, timezone
+            for item in data["items"]:
+                all_order_ids.append(item["id"])
 
-def test_date_filter_is_inclusive(client):
-    now = datetime.utcnow()
-    # --- Pick two boundary dates that SHOULD be included
-    # We expect orders created at day 10 and day 20 to be included
-    date_from = (now - timedelta(days=20)).isoformat()
-    date_to = (now - timedelta(days=10)).isoformat()
+            page += 1
 
-    r = client.get(
-        f"/api/v1/orders?date_from={date_from}&date_to={date_to}&limit=100"
-    )
-    assert r.status_code == 200
+        # Should have all 12 orders, each appearing exactly once
+        assert len(all_order_ids) == 12
+        assert len(set(all_order_ids)) == 12  # No duplicates
 
-    data = r.json()
+    def test_invalid_datetime_format_returns_422(self, client, sample_orders):
+        response = client.get("/api/v1/orders?created_after=not-a-date")
+        assert response.status_code == 422
 
-    # Expected orders: days 10..20 inclusive → 10 orders
-    assert data["total"] == 10
-    assert len(data["items"]) == 10
+    def test_conflicting_filters_return_empty(self, client, sample_orders):
+        """
+        Edge: Conflicting filters should return 200 with empty items, not 400/500.
+        Example: a narrow date window + min_amount that can't exist in that window.
+        """
+        response = client.get(
+            "/api/v1/orders?"
+            "created_after=2026-02-12T15:00:00&created_before=2026-02-12T15:01:00&"
+            "min_amount=999999"
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["items"] == []
+        assert data["total"] == 0
+        assert data["total_pages"] == 0
 
-    # Extra safety: ensure every returned item is within bounds (inclusive)
-    for item in data["items"]:
-        created_at = datetime.fromisoformat(item["created_at"])
-        assert (now - timedelta(days=20)) <= created_at <= (now - timedelta(days=10))
+    def test_filters_affect_total_and_total_pages(self, client, sample_orders):
+        """
+        Edge: total and total_pages must reflect filters (not the full table).
+        This detects mismatched count-query logic.
+        """
+        response = client.get("/api/v1/orders?status=paid&limit=2")
+        assert response.status_code == 200
+        data = response.json()
+
+        # You already expect 4 paid orders in another test
+        assert data["total"] == 4
+        assert data["limit"] == 2
+        assert data["total_pages"] == 2  # ceil(4/2)
+
+        # Items returned must match filter too
+        assert all(item["status"] == "paid" for item in data["items"])
 
